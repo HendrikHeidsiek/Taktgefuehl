@@ -40,7 +40,8 @@ class MixesScreen extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.fromLTRB(32, 0, 32, 16),
               child: Text(
-                'Playlists aus deinen Phasen. Der Server erneuert sie in YouTube Music, so oft du es beim Mix einstellst.',
+                'Playlists aus deinen Phasen oder rund um Songs aus dem Verlauf. Der Server erneuert sie in YouTube Music, '
+                'so oft du es beim Mix einstellst.',
                 style: context.t.bodyMedium!.copyWith(color: c.secondary),
               ),
             ),
@@ -51,6 +52,11 @@ class MixesScreen extends StatelessWidget {
                 text: canCreate
                     ? 'Zum Beispiel 30 % Hip-Hop und 70 % Elektronik, mit ein paar neuen Songs dazwischen.'
                     : 'Mixe setzen sich aus Phasen zusammen. Sobald welche berechnet sind, geht es hier los.',
+                action: Text(
+                  'Oder wähle im Verlauf Songs aus, um die herum ein Mix entsteht.',
+                  style: context.t.bodySmall,
+                  textAlign: TextAlign.center,
+                ),
               ),
             for (final m in store.mixes)
               Padding(
@@ -68,9 +74,18 @@ class MixesScreen extends StatelessWidget {
                         children: [
                           Text(m.name, style: context.t.titleLarge),
                           const SizedBox(height: 10),
-                          _PartsBar(m.parts),
-                          const SizedBox(height: 8),
-                          Text(_partsText(m.parts), style: context.t.bodySmall),
+                          if (m.fromSongs)
+                            Text(
+                              seedsText(m.seeds),
+                              style: context.t.bodySmall,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            )
+                          else ...[
+                            _PartsBar(m.parts),
+                            const SizedBox(height: 8),
+                            Text(_partsText(m.parts), style: context.t.bodySmall),
+                          ],
                           const SizedBox(height: 4),
                           Text(
                             '${m.length} Songs · ${pct(m.novelty)} neu · ${fmtRefresh(m.refreshDays)} · '
@@ -88,6 +103,13 @@ class MixesScreen extends StatelessWidget {
       ),
     );
   }
+}
+
+/// "Ähnlich wie „A“, „B“ und 2 weiteren"
+String seedsText(List<Song> seeds) {
+  final names = seeds.take(2).map((s) => '„${s.title}“').join(', ');
+  final more = seeds.length - 2;
+  return 'Ähnlich wie $names${more > 0 ? ' und $more weiteren' : ''}';
 }
 
 String _partsText(List<MixPart> parts) =>
@@ -265,10 +287,25 @@ class _MixScreenState extends State<MixScreen> {
       body: ListView(
         padding: const EdgeInsets.only(top: 8, bottom: 24),
         children: [
+          if (m.fromSongs)
+            Section(
+              title: 'Ähnlich wie',
+              footer: 'Jeder dieser Songs bekommt den gleichen Anteil am Mix, mit Songs, die ähnlich klingen.',
+              children: [
+                for (final s in m.seeds)
+                  ListTile(
+                    dense: true,
+                    title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(s.artist ?? ''),
+                    trailing: const Icon(Icons.open_in_new, size: 18),
+                    onTap: () => launchUrl(s.url, mode: LaunchMode.externalApplication),
+                  ),
+              ],
+            ),
           Section(
             title: 'Zusammensetzung',
             children: [
-              Padding(padding: const EdgeInsets.all(16), child: _PartsBar(m.parts)),
+              if (!m.fromSongs) Padding(padding: const EdgeInsets.all(16), child: _PartsBar(m.parts)),
               for (final p in m.parts)
                 Row2(p.name ?? 'Phase entfallen', pct(p.share), valueColor: p.name == null ? c.danger : null),
               Row2('Länge', '${m.length} Songs'),
@@ -352,7 +389,8 @@ class _MixScreenState extends State<MixScreen> {
               title:
                   '${_result!.songs.length} Songs${_result!.at != null ? ' · ${_result!.pushed ? 'erstellt' : 'Vorschau'} ${fmtRelative(_result!.at!)}' : ''}',
               footer: _result!.missing > 0
-                  ? '${_result!.missing} Songs fehlen: In manchen Phasen gibt es noch nicht genug passende Songs.'
+                  ? '${_result!.missing} Songs fehlen: ${m.fromSongs ? 'Zu manchen der gewählten Songs' : 'In manchen Phasen'} '
+                        'gibt es noch nicht genug passende Songs.'
                   : null,
               children: [
                 for (final (i, s) in _result!.songs.indexed)
@@ -403,9 +441,11 @@ String fmtNextRefresh(int at) {
   return 'am ${day.day}.${day.month}.';
 }
 
+/// Create or edit a mix: of phases (one slider per phase), or around songs picked in the history (seeds).
 class MixEditor extends StatefulWidget {
   final Mix? mix;
-  const MixEditor({super.key, this.mix});
+  final List<Song>? seeds; // a new mix around these songs
+  const MixEditor({super.key, this.mix, this.seeds});
   @override
   State<MixEditor> createState() => _MixEditorState();
 }
@@ -413,6 +453,8 @@ class MixEditor extends StatefulWidget {
 class _MixEditorState extends State<MixEditor> {
   late final TextEditingController _name;
   final Map<int, double> _weights = {};
+  late final List<Song> _seeds;
+  late final bool _fromSongs;
   late double _length;
   late double _novelty;
   late int _maxIndex;
@@ -424,8 +466,10 @@ class _MixEditorState extends State<MixEditor> {
   void initState() {
     super.initState();
     final m = widget.mix;
-    _name = TextEditingController(text: m?.name ?? '');
-    _length = (m?.length ?? 50).toDouble();
+    _seeds = [...?widget.seeds ?? m?.seeds];
+    _fromSongs = _seeds.isNotEmpty;
+    _name = TextEditingController(text: m?.name ?? (_fromSongs ? _suggestName(_seeds) : ''));
+    _length = (m?.length ?? (_fromSongs ? 30 : 50)).toDouble();
     _novelty = m?.novelty ?? .2;
     final max = m?.maxMinutes ?? 15;
     _maxIndex = _maxSteps.indexOf(max);
@@ -440,6 +484,11 @@ class _MixEditorState extends State<MixEditor> {
 
   double get _total => _weights.values.fold(0, (a, b) => a + b);
 
+  static String _suggestName(List<Song> seeds) {
+    final name = seeds.length == 1 ? 'Wie ${seeds.first.title}' : 'Wie ${seeds.first.title} & Co.';
+    return name.length > 60 ? name.substring(0, 60).trim() : name;
+  }
+
   Future<void> _save() async {
     final name = _name.text.trim();
     final weights = {
@@ -447,17 +496,29 @@ class _MixEditorState extends State<MixEditor> {
         if (e.value > 0) e.key: e.value,
     };
     if (name.isEmpty) return setState(() => _error = 'Gib dem Mix einen Namen.');
-    if (weights.isEmpty) return setState(() => _error = 'Wähle mindestens eine Phase.');
+    if (_fromSongs && _seeds.isEmpty) return setState(() => _error = 'Behalte mindestens einen Song.');
+    if (!_fromSongs && weights.isEmpty) return setState(() => _error = 'Wähle mindestens eine Phase.');
+    if (widget.mix == null && context.read<Store>().mixes.any((m) => m.name.toLowerCase() == name.toLowerCase())) {
+      return setState(() => _error = 'Einen Mix mit diesem Namen gibt es schon.');
+    }
     setState(() {
       _busy = true;
       _error = null;
     });
     final store = context.read<Store>();
     try {
-      await store.api.saveMix(name, weights, _length.round(), _novelty, _maxSteps[_maxIndex], _refreshSteps[_refreshIndex]);
+      await store.api.saveMix(
+        name,
+        _fromSongs ? {} : weights,
+        _length.round(),
+        _novelty,
+        _maxSteps[_maxIndex],
+        _refreshSteps[_refreshIndex],
+        seeds: [for (final s in _seeds) s.videoId],
+      );
       await store.refresh();
       if (!mounted) return;
-      Navigator.pop(context);
+      Navigator.pop(context, true);
       if (widget.mix == null) {
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => MixScreen(name)));
       }
@@ -500,39 +561,60 @@ class _MixEditorState extends State<MixEditor> {
               ),
             ],
           ),
-          Section(
-            title: 'Phasen',
-            footer: 'Die Regler werden zusammen auf 100 % gerechnet.',
-            children: [
-              for (final p in store.phases)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(child: Text(p.name, style: context.t.bodyLarge)),
-                          Text(
-                            _total == 0 || (_weights[p.id] ?? 0) == 0 ? '–' : pct((_weights[p.id] ?? 0) / _total),
-                            style: context.t.bodyLarge!.copyWith(
-                              color: (_weights[p.id] ?? 0) > 0 ? c.tintText : c.tertiary,
-                              fontFeatures: tabular,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Slider(
-                        value: _weights[p.id] ?? 0,
-                        max: 100,
-                        divisions: 20,
-                        onChanged: (v) => setState(() => _weights[p.id] = v),
-                      ),
-                    ],
+          if (_fromSongs)
+            Section(
+              title: 'Ähnlich wie',
+              footer:
+                  'Der Mix beginnt mit diesen Songs. Jeder bekommt den gleichen Anteil, mit Songs aus deinem '
+                  'Verlauf, die ähnlich klingen, und neuen aus seinem YouTube-Radio.',
+              children: [
+                for (final s in _seeds)
+                  ListTile(
+                    dense: true,
+                    title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(s.artist ?? ''),
+                    trailing: IconButton(
+                      tooltip: 'Entfernen',
+                      icon: const Icon(Icons.remove_circle_outline),
+                      onPressed: _seeds.length > 1 ? () => setState(() => _seeds.remove(s)) : null,
+                    ),
                   ),
-                ),
-            ],
-          ),
+              ],
+            ),
+          if (!_fromSongs)
+            Section(
+              title: 'Phasen',
+              footer: 'Die Regler werden zusammen auf 100 % gerechnet.',
+              children: [
+                for (final p in store.phases)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(child: Text(p.name, style: context.t.bodyLarge)),
+                            Text(
+                              _total == 0 || (_weights[p.id] ?? 0) == 0 ? '–' : pct((_weights[p.id] ?? 0) / _total),
+                              style: context.t.bodyLarge!.copyWith(
+                                color: (_weights[p.id] ?? 0) > 0 ? c.tintText : c.tertiary,
+                                fontFeatures: tabular,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Slider(
+                          value: _weights[p.id] ?? 0,
+                          max: 100,
+                          divisions: 20,
+                          onChanged: (v) => setState(() => _weights[p.id] = v),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
           Section(
             title: 'Länge und Neues',
             children: [
@@ -569,7 +651,12 @@ class _MixEditorState extends State<MixEditor> {
                       ],
                     ),
                     Slider(value: _novelty, max: .6, divisions: 12, onChanged: (v) => setState(() => _novelty = v)),
-                    Text('Unbekannte Songs, die klanglich zur jeweiligen Phase passen.', style: context.t.bodySmall),
+                    Text(
+                      _fromSongs
+                          ? 'Unbekannte Songs, die klanglich zu den gewählten Songs passen.'
+                          : 'Unbekannte Songs, die klanglich zur jeweiligen Phase passen.',
+                      style: context.t.bodySmall,
+                    ),
                     const SizedBox(height: 8),
                   ],
                 ),

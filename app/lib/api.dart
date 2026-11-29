@@ -93,9 +93,36 @@ class Api {
 
   Future<List<Mix>> mixes() async => ((await _send('GET', '/api/mixes')) as List).map((e) => Mix.fromJson(e)).toList();
 
-  Future<Mix> saveMix(String name, Map<int, double> weights, int length, double novelty, int maxMinutes, int refreshDays) async =>
+  /// The songs you played, each once. days: 0 = all time; sort: 'recent', 'plays' or 'title'.
+  Future<HistoryPage> history({
+    String q = '',
+    int? phase,
+    int days = 0,
+    bool liked = false,
+    bool own = false,
+    String sort = 'recent',
+    int limit = 100,
+    int offset = 0,
+  }) async {
+    final params = {
+      if (q.isNotEmpty) 'q': q,
+      if (phase != null) 'phase': '$phase',
+      if (days > 0) 'days': '$days',
+      if (liked) 'liked': 'true',
+      if (own) 'own': 'true',
+      'sort': sort,
+      'limit': '$limit',
+      'offset': '$offset',
+    };
+    return HistoryPage.fromJson(await _send('GET', Uri(path: '/api/history', queryParameters: params).toString()));
+  }
+
+  /// A mix of phases (weights) or, with seeds, a mix built around these songs.
+  Future<Mix> saveMix(String name, Map<int, double> weights, int length, double novelty, int maxMinutes, int refreshDays,
+          {List<String> seeds = const []}) async =>
       Mix.fromJson(await _send('PUT', '/api/mixes/${Uri.encodeComponent(name)}', body: {
         'weights': weights.map((k, v) => MapEntry('$k', v)),
+        'seeds': seeds,
         'length': length,
         'novelty': novelty,
         'max_minutes': maxMinutes,

@@ -66,6 +66,8 @@ def cmd_mix_list(args) -> None:
     names = {c["id"]: c["name"] for c in phases.summary()}
     for m in db.query("SELECT * FROM mixes ORDER BY name"):
         parts = ", ".join(f"{w:.0%} {names.get(int(c), f'(Phase {c} weg)')}" for c, w in json.loads(m["weights"]).items())
+        if seeds := mixer.seeds_of(m):
+            parts = "ähnlich wie " + ", ".join(f"„{s['title']}“" for s in mixer.song_list(seeds))
         built = time.strftime("%d.%m. %H:%M", time.localtime(m["built_at"])) if m["built_at"] else "nie"
         print(f"{m['name']}: {parts} · {m['length']} Songs · {m['novelty']:.0%} neu · zuletzt {built}")
 

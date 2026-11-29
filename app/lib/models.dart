@@ -122,6 +122,7 @@ class Song {
   final String title;
   final String? artist;
   final bool isNew;
+  const Song({required this.videoId, required this.title, this.artist, this.isNew = false});
   Song.fromJson(Map<String, dynamic> j)
     : videoId = j['video_id'] as String,
       title = j['title'] as String? ?? '?',
@@ -179,6 +180,7 @@ class Mix {
   final int? builtAt;
   final String? playlistUrl;
   final List<MixPart> parts;
+  final List<Song> seeds; // songs the mix is built around instead of phases
   Mix.fromJson(Map<String, dynamic> j)
     : name = j['name'] as String,
       length = _int(j['length'])!,
@@ -188,7 +190,44 @@ class Mix {
       nextRefresh = _int(j['next_refresh']),
       builtAt = _int(j['built_at']),
       playlistUrl = j['playlist_url'] as String?,
-      parts = ((j['parts'] as List?) ?? []).map((e) => MixPart.fromJson(e)).toList();
+      parts = ((j['parts'] as List?) ?? []).map((e) => MixPart.fromJson(e)).toList(),
+      seeds = ((j['seeds'] as List?) ?? []).map((e) => Song.fromJson(e)).toList();
+
+  bool get fromSongs => seeds.isNotEmpty;
+}
+
+/// A song of the play log: how often and when it was last played in the chosen period.
+class HistorySong {
+  final String videoId;
+  final String title;
+  final String? artist;
+  final String? album;
+  final bool liked;
+  final int plays;
+  final int lastAt;
+  final bool approx; // the last play time is estimated
+  final int? phaseId;
+  final String? phase;
+  HistorySong.fromJson(Map<String, dynamic> j)
+    : videoId = j['video_id'] as String,
+      title = j['title'] as String? ?? '?',
+      artist = j['artist'] as String?,
+      album = j['album'] as String?,
+      liked = j['liked'] == true,
+      plays = _int(j['plays']) ?? 0,
+      lastAt = _int(j['last_at']) ?? 0,
+      approx = j['approx'] == true,
+      phaseId = _int(j['phase_id']),
+      phase = j['phase'] as String?;
+  Uri get url => Uri.parse('https://music.youtube.com/watch?v=$videoId');
+}
+
+class HistoryPage {
+  final int total;
+  final List<HistorySong> songs;
+  HistoryPage.fromJson(Map<String, dynamic> j)
+    : total = _int(j['total']) ?? 0,
+      songs = ((j['songs'] as List?) ?? []).map((e) => HistorySong.fromJson(e)).toList();
 }
 
 class BuildResult {

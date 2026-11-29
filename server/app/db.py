@@ -116,9 +116,11 @@ def init(data_path: Path) -> None:
     # mixes.max_minutes: longest song a mix takes (hour-long DJ sets and study loops stay out), 0 = no limit.
     # mixes.refresh_days: how often the daily run renews the mix, 0 = only by hand.
     # plays.via: name of the Taktgefühl mix the play came from (history.mark_mix_plays), NULL = chosen yourself.
+    # mixes.seeds: JSON list of the songs a mix is built around (mixer.build_seeded), NULL = a mix of phases.
     for table, column in (("artists", "source TEXT"), ("tracks", "tags TEXT"),
                           ("mixes", "max_minutes INTEGER NOT NULL DEFAULT 15"),
-                          ("mixes", "refresh_days INTEGER NOT NULL DEFAULT 7"), ("plays", "via TEXT")):
+                          ("mixes", "refresh_days INTEGER NOT NULL DEFAULT 7"), ("plays", "via TEXT"),
+                          ("mixes", "seeds TEXT")):
         if column.split()[0] not in {r["name"] for r in query(f"PRAGMA table_info({table})")}:
             write(f"ALTER TABLE {table} ADD COLUMN {column}")
     # Mixes pushed before mix_pushes existed: their last pushed song list stands in from the push on.

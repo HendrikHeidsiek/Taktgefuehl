@@ -164,3 +164,51 @@ def test_listening_to_a_mix_does_not_feed_back(library):
     scores = {t["video_id"]: t["score"] for t in mixer.known_tracks(families["rock"]["id"], NOW)}
     others = [s for v, s in scores.items() if v not in rock]
     assert max(scores[v] for v in rock if v[-1] != "0") <= max(others) + 0.01  # song 0 of an artist is liked
+
+
+def test_mix_around_chosen_songs(library):
+    """Two songs of different phases: each gets half the mix, with songs close to it and none from rock."""
+    phases.compute(NOW)
+    hip, edm = library["hip hop"][1], library["edm"][1]
+    mixer.save_mix("Basis", {}, length=30, novelty=0.2, seeds=[hip, edm])
+    result = mixer.build("Basis", FakeYT(), now=NOW, rng=random.Random(2))
+    ids = result["video_ids"]
+    assert len(ids) == len(set(ids)) == 30
+    assert ids[:2] == [hip, edm]  # the chosen songs open the mix
+    assert not any(v.startswith("rock-") or v in library["rock"] for v in ids)
+    known = [v for v in ids if not v.startswith("new-")]
+    assert abs(sum(v in library["hip hop"] for v in known) - sum(v in library["edm"] for v in known)) <= 2
+    assert result["new"] > 0 and result["seeds"] == [hip, edm]
+
+    yt = FakeYT()
+    mixer.push(yt, result, now=NOW)
+    assert any(c[0] == "edit" and c[1].startswith("Ähnlich wie") for c in yt.calls) or yt.playlists["PL1"] == ids
+
+
+def test_mix_around_songs_without_tags_stays_with_the_artist(data):
+    from conftest import add_play, add_track
+    for vid, artist in (("a1", "Eins"), ("a2", "Eins"), ("b1", "Zwei"), ("b2", "Zwei")):
+        add_track(vid, artist)
+        add_play(vid, NOW - 1000)
+    mixer.save_mix("Eins", {}, length=10, novelty=0, seeds=["a1"])
+    assert mixer.build("Eins", None, now=NOW)["video_ids"] == ["a1", "a2"]
+
+
+def test_song_history_filters(library):
+    from app import history
+    from conftest import DAY
+    phases.compute(NOW)
+    played = db.one("SELECT COUNT(DISTINCT video_id) FROM plays")[0]
+    everything = history.songs(limit=500)
+    assert everything["total"] == played and len({s["video_id"] for s in everything["songs"]}) == played
+    assert everything["songs"][0]["last_at"] >= everything["songs"][-1]["last_at"]
+    kendrick = history.songs(q="kendr")
+    assert kendrick["total"] == 6 and all(s["artist"] == "Kendrick Lamar" for s in kendrick["songs"])
+    assert history.songs(q="kendr lamar")["total"] == 6 and history.songs(q="kendr muse")["total"] == 0
+    assert all(s["liked"] for s in history.songs(liked=True)["songs"])
+    by_plays = history.songs(sort="plays")["songs"]
+    assert by_plays[0]["plays"] >= by_plays[-1]["plays"]
+    pid = kendrick["songs"][0]["phase_id"]
+    assert pid and all(s["phase_id"] == pid for s in history.songs(phase=pid, limit=200)["songs"])
+    assert history.songs(since=NOW - 7 * DAY)["total"] < everything["total"]
+    assert history.songs(q="100%_")["total"] == 0  # LIKE wildcards are taken literally

@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import ai, costs, db, jobs, mixer, oauth, phases, pipeline, report, sound, takeout, ytm
+from . import ai, costs, db, history, jobs, mixer, oauth, phases, pipeline, report, sound, takeout, ytm
 from .auth import drop_pseudo_headers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -412,10 +412,24 @@ def rename_phase(phase_id: int, body: PhaseIn, _=Depends(session)):
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- history
+
+@app.get("/api/history")
+def song_history(q: str = "", phase: int | None = None, days: int = 0, liked: bool = False,
+                 own: bool = False, sort: str = "recent", limit: int = 100, offset: int = 0, _=Depends(session)):
+    """The songs you played, each once, newest first (sort: recent, plays, title). Filters: q (title,
+    artist, album), phase id, days (0 = all time), liked, own (leave out plays from the mixes)."""
+    if sort not in history.SORTS:
+        raise HTTPException(422, "Unbekannte Sortierung.")
+    since = int(time.time()) - days * 86400 if days > 0 else None
+    return history.songs(q.strip()[:100], phase, since, liked, own, sort, max(1, min(limit, 200)), max(0, offset))
+
+
 # ---------------------------------------------------------------- mixes
 
 class MixIn(BaseModel):
-    weights: dict[int, float]  # phase id -> share (any scale, normalised here)
+    weights: dict[int, float] = {}  # phase id -> share (any scale, normalised here)
+    seeds: list[str] = Field([], max_length=mixer.MAX_SEEDS)  # or: songs to build the mix around
     length: int = Field(50, ge=10, le=200)
     novelty: float = Field(0.2, ge=0, le=1)
     max_minutes: int = Field(15, ge=0, le=600)  # longest song, 0 = no limit
@@ -429,7 +443,8 @@ class BuildIn(BaseModel):
 def _mix_out(m) -> dict:
     names = {r["id"]: r["name"] for r in db.query("SELECT id, name FROM clusters WHERE active = 1")}
     weights = {int(k): v for k, v in json.loads(m["weights"]).items()}
-    return {"name": m["name"], "length": m["length"], "novelty": m["novelty"], "max_minutes": m["max_minutes"],
+    seeds = mixer.seeds_of(m)
+    return {"seeds": mixer.song_list(seeds), "name": m["name"], "length": m["length"], "novelty": m["novelty"], "max_minutes": m["max_minutes"],
             "refresh_days": m["refresh_days"], "next_refresh": mixer.next_refresh(m), "built_at": m["built_at"],
             "playlist_url": f"https://music.youtube.com/playlist?list={m['playlist_id']}" if m["playlist_id"] else None,
             "parts": [{"phase_id": cid, "name": names.get(cid), "share": w} for cid, w in weights.items()]}
@@ -447,6 +462,14 @@ def save_mix(name: str, body: MixIn, _=Depends(session)):
     weights = {k: v for k, v in body.weights.items() if v > 0}
     if not name or len(name) > 60:
         raise HTTPException(422, "Name fehlt oder ist zu lang.")
+    if body.seeds:
+        seeds = list(dict.fromkeys(body.seeds))
+        known = {r["video_id"] for r in db.query(
+            f"SELECT video_id FROM tracks WHERE video_id IN ({','.join('?' * len(seeds))})", seeds)}
+        if set(seeds) - known:
+            raise HTTPException(422, "Mindestens einer der Songs ist nicht bekannt.")
+        mixer.save_mix(name, {}, body.length, body.novelty, body.max_minutes, body.refresh_days, seeds=seeds)
+        return _mix_out(db.one("SELECT * FROM mixes WHERE name = ?", (name,)))
     if not weights or not set(weights) <= active:
         raise HTTPException(422, "Mindestens eine bestehende Phase mit Anteil über 0 wählen.")
     total = sum(weights.values())

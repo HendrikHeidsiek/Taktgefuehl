@@ -5,6 +5,8 @@ import random
 import time
 from collections import defaultdict
 
+import numpy as np
+
 from . import ai, db, history, phases, sound, ytm
 
 DAY = 86400
@@ -12,15 +14,26 @@ MAX_PER_ARTIST = 3
 RADIO_SEEDS = 5
 CANDIDATE_FACTOR = 3  # radio songs collected per new song wanted, before checking the fit
 TEMPERATURE = 0.8  # randomness when picking known songs; 0 = always the top-scored ones
+MAX_SEEDS = 20
+SEED_POOL = 4  # mixes built around songs: the closest known songs considered per song wanted
+SIMILARITY_WEIGHT = 6  # ...and how much closeness counts against the play score when picking among them
 
 
 def save_mix(name: str, weights: dict[int, float], length: int = 50, novelty: float = 0.2,
-             max_minutes: int = 15, refresh_days: int = 7) -> None:
-    """max_minutes: longest song the mix takes, 0 = no limit. refresh_days: renewal interval, 0 = by hand."""
-    db.write("INSERT INTO mixes(name, weights, length, novelty, max_minutes, refresh_days) VALUES(?,?,?,?,?,?) "
-             "ON CONFLICT(name) DO UPDATE SET weights = excluded.weights, length = excluded.length, "
-             "novelty = excluded.novelty, max_minutes = excluded.max_minutes, refresh_days = excluded.refresh_days",
-             (name, json.dumps({str(k): v for k, v in weights.items()}), length, novelty, max_minutes, refresh_days))
+             max_minutes: int = 15, refresh_days: int = 7, seeds: list[str] | None = None) -> None:
+    """max_minutes: longest song the mix takes, 0 = no limit. refresh_days: renewal interval, 0 = by hand.
+    seeds: songs the mix is built around instead of phases (weights are then ignored)."""
+    db.write("INSERT INTO mixes(name, weights, length, novelty, max_minutes, refresh_days, seeds) "
+             "VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET weights = excluded.weights, "
+             "length = excluded.length, novelty = excluded.novelty, max_minutes = excluded.max_minutes, "
+             "refresh_days = excluded.refresh_days, seeds = excluded.seeds",
+             (name, json.dumps({str(k): v for k, v in (weights if not seeds else {}).items()}), length, novelty,
+              max_minutes, refresh_days, json.dumps(list(seeds)) if seeds else None))
+
+
+def seeds_of(mix) -> list[str]:
+    """The songs a mix is built around; empty for a mix of phases."""
+    return json.loads(mix["seeds"]) if mix["seeds"] else []
 
 
 SLACK = 6 * 3600  # the daily run starts at slightly different times; a mix built yesterday evening counts as a day old
@@ -64,17 +77,20 @@ def split(total: int, weights: dict[int, float]) -> dict[int, int]:
     return counts
 
 
-def known_tracks(cluster_id: int, now: int, max_seconds: int | None = None) -> list[dict]:
-    """Songs of the phase with a score; max_seconds leaves out longer ones (unknown length counts as fine).
+def known_tracks(cluster_id: int | None, now: int, max_seconds: int | None = None) -> list[dict]:
+    """Songs of the phase (all played or liked songs with None) with a score; max_seconds leaves out
+    longer ones (unknown length counts as fine).
     The score counts only plays you chose yourself, so a song doesn't climb by being in the mixes; plays
     from the mixes still count as recently played. A song only heard in a mix comes back once you like it."""
+    phase = ("JOIN cluster_tracks ct ON ct.video_id = t.video_id AND ct.cluster_id = ? "
+             if cluster_id is not None else "")
     rows = db.query(
         "SELECT t.video_id, t.artist, t.liked, COUNT(CASE WHEN p.via IS NULL THEN p.id END) AS plays, "
         "MAX(p.at) AS last_at, COUNT(CASE WHEN p.via IS NULL AND p.at >= ? THEN p.id END) AS plays_90d "
-        "FROM tracks t JOIN cluster_tracks ct ON ct.video_id = t.video_id AND ct.cluster_id = ? "
+        f"FROM tracks t {phase}"
         "LEFT JOIN plays p ON p.video_id = t.video_id WHERE t.duration IS NULL OR t.duration <= ? "
         "GROUP BY t.video_id HAVING plays > 0 OR t.liked = 1",
-        (now - 90 * DAY, cluster_id, max_seconds or 1 << 40))
+        (now - 90 * DAY, *([cluster_id] if cluster_id is not None else []), max_seconds or 1 << 40))
     out = []
     for r in rows:
         score = math.log1p(r["plays"]) + 0.5 * math.log1p(r["plays_90d"]) + 1.5 * r["liked"]
@@ -107,14 +123,16 @@ def _artist_fits(artist: str, cluster_id: int, by_track: dict[str, int]) -> bool
     return not clusters or cluster_id in clusters
 
 
-def find_new(yt, cluster_id: int, seeds: list[str], n: int, exclude: set[str], claude=None,
-             listen=None, max_seconds: int | None = None) -> list[dict]:
+def find_new(yt, cluster_id: int | None, seeds: list[str], n: int, exclude: set[str], claude=None,
+             listen=None, max_seconds: int | None = None, fits=None) -> list[dict]:
     """Unheard songs from the YTM radio of the seeds that fit the phase.
 
     Each candidate is judged as a song: its AI tags and, with listen, its sound fingerprint (fetched on
     demand, one after the other, until enough fit) must be closest to this phase's centre. One loved song
     of an artist does not make the rest of the artist welcome. Without either, an artist rule stands in.
     listen(video_id) analyses a song and stores its fingerprint (sound.analyze_many).
+    fits(video_id, artist, tags, vec) replaces the phase check (mixes built around songs); tags is None
+    when the AI did not judge the song, vec None without a fingerprint.
     """
     if n <= 0 or not seeds:
         return []
@@ -145,7 +163,7 @@ def find_new(yt, cluster_id: int, seeds: list[str], n: int, exclude: set[str], c
         tags = ai.tag_tracks(claude, items, log=lambda m: None, purpose="Mix: neue Songs prüfen")
         db.write_many([("UPDATE tracks SET tags = ? WHERE video_id = ?", (json.dumps(tags.get(vid, {})), vid))
                        for vid in candidates])
-    by_track = phases.track_cluster()
+    by_track = phases.track_cluster() if fits is None else {}
     known = sound.vectors(list(candidates))
     found = []
     for vid, t in candidates.items():
@@ -154,12 +172,14 @@ def find_new(yt, cluster_id: int, seeds: list[str], n: int, exclude: set[str], c
         if vec is None and listen:
             listen(vid)
             vec = sound.vectors([vid]).get(vid)
-        if vid in tags or vec is not None:
+        if fits is not None:
+            ok = fits(vid, artist, tags.get(vid), vec)
+        elif vid in tags or vec is not None:
             best, sim = phases.best_cluster(tags.get(vid, {}), vec)
-            fits = best == cluster_id and sim >= phases.FIT_SIMILARITY
+            ok = best == cluster_id and sim >= phases.FIT_SIMILARITY
         else:
-            fits = _artist_fits(artist, cluster_id, by_track)
-        if fits:
+            ok = _artist_fits(artist, cluster_id, by_track)
+        if ok:
             found.append({"video_id": vid, "artist": artist, "new": True})
             if len(found) == n:
                 break
@@ -205,6 +225,8 @@ def build(name: str, yt=None, now: int | None = None, rng: random.Random | None 
     mix = db.one("SELECT * FROM mixes WHERE name = ?", (name,))
     if not mix:
         raise ValueError(f"Mix {name!r} gibt es nicht.")
+    if mix["seeds"]:
+        return build_seeded(mix, yt, now, rng, claude, listen)
     weights = {int(k): v for k, v in json.loads(mix["weights"]).items()}
     counts = split(mix["length"], weights)
     max_seconds = mix["max_minutes"] * 60 or None
@@ -230,12 +252,128 @@ def build(name: str, yt=None, now: int | None = None, rng: random.Random | None 
             "new": sum(1 for t in ordered if t.get("new")), "short": short, "weights": weights}
 
 
+# ---------------------------------------------------------------- mixes built around chosen songs
+
+def features(tags: dict[str, float] | None, vec: np.ndarray | None) -> tuple[dict[str, float], np.ndarray | None]:
+    """A song as unit tag vector (with umbrella genres, like the phases) and unit sound fingerprint."""
+    t = phases.expand(tags) if tags else {}
+    norm = math.sqrt(sum(v * v for v in t.values())) or 1
+    return {k: v / norm for k, v in t.items()}, (vec / (np.linalg.norm(vec) or 1) if vec is not None else None)
+
+
+def similarity(a, b) -> float | None:
+    """Cosine similarity of two songs (features()), sound and tags weighted like the phases; None when the
+    two have nothing in common to compare."""
+    parts = []
+    if a[0] and b[0]:
+        small, big = sorted((a[0], b[0]), key=len)
+        parts.append((phases.TAG_WEIGHT ** 2, sum(v * big.get(k, 0) for k, v in small.items())))
+    if a[1] is not None and b[1] is not None:
+        parts.append((phases.SOUND_WEIGHT ** 2, float(a[1] @ b[1])))
+    if not parts:
+        return None
+    return sum(w * x for w, x in parts) / sum(w for w, _ in parts)
+
+
+def _seed_similarity(f, artist: str, seed_f, seed_artist: str) -> float | None:
+    """How close a song is to a seed. Without tags and sound on one side, only the seed's own artist counts."""
+    sim = similarity(f, seed_f)
+    if sim is None and artist and artist == seed_artist:
+        return 0.5
+    return sim
+
+
+def build_seeded(mix, yt=None, now: int | None = None, rng: random.Random | None = None, claude=None,
+                 listen=None) -> dict:
+    """A mix around the songs you picked: the picked songs themselves, then for each of them the songs
+    you know that are closest to it (sound and tags, like the phases), and new songs from its radio that
+    are at least as close as those. Each picked song gets an equal share, so two different songs give
+    a mix of both instead of something in between."""
+    now = now or int(time.time())
+    rng = rng or random.Random()
+    rows = {r["video_id"]: r for r in db.query(
+        f"SELECT video_id, artist FROM tracks WHERE video_id IN ({','.join('?' * len(seeds_of(mix)))})",
+        seeds_of(mix))}
+    seeds = [s for s in seeds_of(mix) if s in rows]
+    if not seeds:
+        raise ValueError(f"Die Songs, um die der Mix „{mix['name']}“ gebaut ist, gibt es nicht mehr.")
+    tags, sounds = phases.track_tags(), sound.vectors()
+    seed_features = {s: features(tags.get(s), sounds.get(s)) for s in seeds}
+    seed_artists = {s: (rows[s]["artist"] or "").lower() for s in seeds}
+    max_seconds = mix["max_minutes"] * 60 or None
+
+    # Each seed ranks all known songs by closeness to itself; a song goes to whichever seed picks it first.
+    near: dict[str, list[dict]] = defaultdict(list)
+    for t in known_tracks(None, now, max_seconds):
+        if t["video_id"] in seed_features:
+            continue
+        f = features(tags.get(t["video_id"]), sounds.get(t["video_id"]))
+        for s in seeds:
+            sim = _seed_similarity(f, t["artist"], seed_features[s], seed_artists[s])
+            if sim is not None:
+                near[s].append({**t, "sim": sim, "score": SIMILARITY_WEIGHT * sim + 0.5 * t["score"]})
+
+    counts = split(max(0, mix["length"] - len(seeds)), {s: 1 / len(seeds) for s in seeds})
+    used: set[str] = set(seeds)
+    per_seed: dict[str, list[dict]] = {}
+    short = {}
+    for s in seeds:
+        n = counts[s]
+        ranked = sorted(near[s], key=lambda t: -t["sim"])
+        # The closest songs, at least as close as a new song must be to a phase; when there are too few,
+        # the next closest ones that still share something.
+        pool = [t for t in ranked if t["sim"] >= phases.FIT_SIMILARITY][:max(SEED_POOL * n, 20)]
+        if len(pool) < n:
+            pool = [t for t in ranked if t["sim"] > 0][:n]
+        n_new = round(n * mix["novelty"]) if yt else 0
+        known = pick_known(pool, n - n_new, rng, used)
+        used |= {t["video_id"] for t in known}
+        new = []
+        if yt and n_new:
+            # New songs must come at least as close to this seed as the known songs picked for it. One
+            # with neither tags nor sound is taken on the radio's word, like in the mixes of phases.
+            bar = max(phases.FIT_SIMILARITY, min((t["sim"] for t in known), default=phases.FIT_SIMILARITY))
+
+            def fits(vid, artist, song_tags, vec, s=s, bar=bar):
+                if song_tags is None:  # not judged by the AI: the artist's tags stand in, like for the phases
+                    row = db.one("SELECT tags FROM artists WHERE name = ?", (artist,))
+                    song_tags = json.loads(row["tags"]) if row else None
+                f = features(song_tags, vec)
+                sim = _seed_similarity(f, artist, seed_features[s], seed_artists[s])
+                return True if sim is None else sim >= bar
+
+            new = find_new(yt, None, [s] + [t["video_id"] for t in known], n_new, used, claude, listen,
+                           max_seconds, fits=fits)
+            used |= {t["video_id"] for t in new}
+        if len(known) + len(new) < n:
+            extra = pick_known(pool, n - len(known) - len(new), rng, used)
+            known += extra
+            used |= {t["video_id"] for t in extra}
+        if len(known) + len(new) < n:
+            short[s] = n - len(known) - len(new)
+        per_seed[s] = [{"video_id": s}] + _spread_new(known, new)
+    ordered = interleave(per_seed, {s: 1 / len(seeds) for s in seeds})
+    return {"name": mix["name"], "video_ids": [t["video_id"] for t in ordered],
+            "new": sum(1 for t in ordered if t.get("new")), "short": short, "weights": {}, "seeds": seeds}
+
+
+def _description(mix, result: dict) -> str:
+    if result.get("seeds"):
+        rows = {r["video_id"]: r for r in db.query(
+            f"SELECT video_id, title, artist FROM tracks WHERE video_id IN ({','.join('?' * len(result['seeds']))})",
+            result["seeds"])}
+        names = [f"„{rows[s]['title']}“" + (f" von {rows[s]['artist']}" if rows[s]["artist"] else "")
+                 for s in result["seeds"][:3] if s in rows]
+        more = len(result["seeds"]) - len(names)
+        return "Ähnlich wie " + ", ".join(names) + (f" und {more} weiteren" if more > 0 else "")
+    names = {r["id"]: r["name"] for r in db.query("SELECT id, name FROM clusters")}
+    return ", ".join(f"{round(w * 100)} % {names.get(cid, cid)}" for cid, w in result["weights"].items())
+
+
 def push(yt, result: dict, now: int | None = None) -> str:
     now = now or int(time.time())
     mix = db.one("SELECT * FROM mixes WHERE name = ?", (result["name"],))
-    names = {r["id"]: r["name"] for r in db.query("SELECT id, name FROM clusters")}
-    parts = ", ".join(f"{round(w * 100)} % {names.get(cid, cid)}" for cid, w in result["weights"].items())
-    description = f"{parts}. Automatisch erstellt am {time.strftime('%d.%m.%Y', time.localtime(now))}."
+    description = f"{_description(mix, result)}. Automatisch erstellt am {time.strftime('%d.%m.%Y', time.localtime(now))}."
     try:
         playlist_id = ytm.call(yt, ytm.replace_playlist, yt, mix["playlist_id"], f"Taktgefühl: {mix['name']}",
                                description, result["video_ids"])

@@ -148,3 +148,41 @@ def sync_likes(yt) -> int:
     statements += [db.track_statement(t, liked=True) for t in liked]
     db.write_many(statements)
     return len(liked)
+
+
+SORTS = {"recent": "last_at DESC", "plays": "plays DESC, last_at DESC", "title": "t.title COLLATE NOCASE, last_at DESC"}
+
+
+def songs(q: str = "", phase: int | None = None, since: int | None = None, liked: bool = False,
+          own: bool = False, sort: str = "recent", limit: int = 100, offset: int = 0) -> dict:
+    """The play log as a song list for picking songs: each song once, with how often and when it was
+    last played in the period. q matches title, artist or album; own leaves out plays from the mixes."""
+    where, params = ["1=1"], []
+    play_filter = ""
+    if since:
+        play_filter += " AND p.at >= ?"
+        params.append(since)
+    if own:
+        play_filter += " AND p.via IS NULL"
+    for word in q.split():
+        like = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where.append("(t.title LIKE ? ESCAPE '\\' OR t.artist LIKE ? ESCAPE '\\' OR t.album LIKE ? ESCAPE '\\')")
+        params += [like, like, like]
+    if liked:
+        where.append("t.liked = 1")
+    if phase is not None:
+        where.append("ph.cluster_id = ?")
+        params.append(phase)
+    base = (
+        "FROM tracks t JOIN plays p ON p.video_id = t.video_id" + play_filter + " "
+        "LEFT JOIN (SELECT ct.video_id, MIN(ct.cluster_id) AS cluster_id FROM cluster_tracks ct "
+        "JOIN clusters c ON c.id = ct.cluster_id AND c.active = 1 GROUP BY ct.video_id) ph ON ph.video_id = t.video_id "
+        "LEFT JOIN clusters c ON c.id = ph.cluster_id "
+        f"WHERE {' AND '.join(where)} GROUP BY t.video_id")
+    total = db.one(f"SELECT COUNT(*) FROM (SELECT t.video_id {base})", params)[0]
+    rows = db.query(
+        "SELECT t.video_id, t.title, t.artist, t.album, t.duration, t.liked, COUNT(p.id) AS plays, "
+        f"MAX(p.at) AS last_at, MAX(p.approx) AS approx, ph.cluster_id AS phase_id, c.name AS phase {base} "
+        f"ORDER BY {SORTS.get(sort, SORTS['recent'])} LIMIT ? OFFSET ?", (*params, limit, offset))
+    return {"total": total, "songs": [{**dict(r), "liked": bool(r["liked"]), "approx": bool(r["approx"])}
+                                      for r in rows]}

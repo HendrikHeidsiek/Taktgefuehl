@@ -204,3 +204,28 @@ def test_ai_model_choice_and_costs(client):
     assert client.post("/api/ai/models/refresh").status_code == 409  # no key
     c = client.get("/api/ai/costs").json()
     assert c["total"] == 0 and c["months"] == [] and c["currency"] == "USD"
+
+
+def test_history_and_mix_from_songs(client, data, monkeypatch):
+    songs = client.get("/api/history?q=avicii&limit=2").json()
+    assert songs["total"] == 6 and len(songs["songs"]) == 2 and songs["songs"][0]["phase"]
+    assert client.get("/api/history?sort=wild").status_code == 422
+    seeds = [s["video_id"] for s in songs["songs"]]
+    assert client.put("/api/mixes/Basis", json={"seeds": ["gibtsnicht"]}).status_code == 422
+    r = client.put("/api/mixes/Basis", json={"seeds": seeds, "length": 20, "novelty": 0.2})
+    assert r.status_code == 200
+    assert [s["video_id"] for s in r.json()["seeds"]] == seeds and r.json()["parts"] == []
+
+    yt = FakeYT()
+    monkeypatch.setattr(ytm, "client", lambda path: yt)
+    (data / ytm.AUTH_FILE).write_text("{}")
+    client.post("/api/mixes/Basis/build", json={"push": True})
+    wait_for_job(client, "mix")
+    assert client.get("/api/jobs?lane=mix").json()["error"] is None
+    built = client.get("/api/mixes/Basis/result").json()
+    assert len(built["songs"]) == 20 and [s["video_id"] for s in built["songs"][:2]] == seeds
+
+    # switching back to phases drops the songs
+    ps = client.get("/api/phases").json()
+    r = client.put("/api/mixes/Basis", json={"weights": {str(ps[0]["id"]): 100}, "length": 20})
+    assert r.json()["seeds"] == [] and len(r.json()["parts"]) == 1
